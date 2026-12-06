@@ -703,8 +703,8 @@ constexpr float kGradVecs2FinalThreshold      = -20.0f;
 
 template <typename IndexT>
 __device__ __forceinline__ float score_center_2x2(
-    const float conv_z0[513][6],
-    const float conv_z1[513][6],
+    const float conv_z0[][6],
+    const float conv_z1[][6],
     const IndexT* idx0,
     const IndexT* idx1)
 {
@@ -717,8 +717,8 @@ __device__ __forceinline__ float score_center_2x2(
 
 template <typename IndexT>
 __device__ __forceinline__ float score_full_12(
-    const float conv_z0[513][6],
-    const float conv_z1[513][6],
+    const float conv_z0[][6],
+    const float conv_z1[][6],
     const IndexT* idx0,
     const IndexT* idx1)
 {
@@ -734,6 +734,31 @@ __device__ __forceinline__ float score_full_12(
 namespace KernelFilterGradVecs1 {
 constexpr uint32_t block_dim_x = 256;
 
+// Each of the gate's four conv values c is stored as q = floor(2c) + 31. Every kernel_0A entry is
+// <= 0, so c <= 0 and q <= 31: four q plus 32 is at most 156, so a byte never carries into the
+// next. If the float gate keeps a window, its four values are <= 0, so the gate's partial sums lie
+// in [-12, 0] and each of its three adds rounds by at most 2^-21: the values sum to at least
+// -12 - 2^-19. As floor(2c) > 2c - 1, their floor(2c) sum to at least -28, their q to at least
+// 4 * 31 - 28 = 96, and adding 32 sets the byte's top bit. So the byte test keeps every window
+// the float gate keeps, and those run the unchanged gate and score.
+static_assert(kGradVecs1PrefilterThreshold == -12.0f);
+
+__device__ __forceinline__ uint32_t gate_quantize(float c)
+{
+  const int32_t q = __float2int_rd(c * 2.0f);
+  return (uint32_t)((q < -31 ? -31 : q) + 31);
+}
+
+// For the windows (x, 4 * z4 + b), b = 0..3: bit 8 * b + 7 of the result is set when the float
+// gate may keep window b.
+__device__ __forceinline__ uint32_t gate_bytes(const uint32_t* gate_q, uint2 offsets, uint32_t z4)
+{
+  const uint32_t sum = 0x20202020u +
+                       gate_q[(offsets.x & 0xFFFF) + z4] + gate_q[(offsets.x >> 16) + z4] +
+                       gate_q[(offsets.y & 0xFFFF) + z4] + gate_q[(offsets.y >> 16) + z4];
+  return sum & 0x80808080u;
+}
+
 __global__
 __launch_bounds__(block_dim_x) void kernel(
     const InputBuffer<uint64_t> seeds,
@@ -743,10 +768,17 @@ __launch_bounds__(block_dim_x) void kernel(
   __shared__ alignas(16) ImprovedNoise oct_0A;
   __shared__ alignas(16) float shared_kernel_0A[6][6][16][2];
 
-  __shared__ float conv_z0[513][6];
-  __shared__ float conv_z1[513][6];
+  __shared__ float conv_z0[256][6];
+  __shared__ float conv_z1[256][6];
 
   __shared__ alignas(16) uint8_t idx_xy[2][272];
+
+  // The gate's columns (y, dnx) = (0, 2), (0, 3), (1, 2), (1, 3) as bytes, then in four copies
+  // shifted by 0..3 bytes so every word the scan reads is aligned (128 words: z4 adds up to 63
+  // to a start below 64), and per x where its four columns' words start
+  __shared__ alignas(4) uint8_t gate_raw[4][256];
+  __shared__ uint32_t gate_q[4][4][128];
+  __shared__ uint2 gate_offsets[256];
 
   const int32_t nz = threadIdx.x;
 
@@ -787,8 +819,11 @@ __launch_bounds__(block_dim_x) void kernel(
 
         conv_z0[nz][dnx] = conv0;
         conv_z1[nz][dnx] = conv1;
-        conv_z0[nz + 256][dnx] = conv0;
-        conv_z1[nz + 256][dnx] = conv1;
+        // the gate's columns 0..3 are (z0, dnx 2), (z0, 3), (z1, 2), (z1, 3)
+        if (dnx == 2 || dnx == 3) {
+          gate_raw[dnx - 2][nz] = gate_quantize(conv0);
+          gate_raw[dnx][nz] = gate_quantize(conv1);
+        }
       }
     }
 
@@ -810,36 +845,52 @@ __launch_bounds__(block_dim_x) void kernel(
 
     __syncthreads();
 
-    int32_t x = x_center;
-    const int32_t z = z_center + nz * cell_size;
-
-    uchar4 c0_0 = *reinterpret_cast<const uchar4*>(&idx_xy[0][0]);
-    uchar4 c0_1 = *reinterpret_cast<const uchar4*>(&idx_xy[0][4]);
-    uchar4 c1_0 = *reinterpret_cast<const uchar4*>(&idx_xy[1][0]);
-    uchar4 c1_1 = *reinterpret_cast<const uchar4*>(&idx_xy[1][4]);
-
-    for (int32_t nx = 0; nx < 256; nx += 8) {
-      uchar4 c0_2 = *reinterpret_cast<const uchar4*>(&idx_xy[0][nx + 8]);
-      uchar4 c0_3 = *reinterpret_cast<const uchar4*>(&idx_xy[0][nx + 12]);
-      uchar4 c1_2 = *reinterpret_cast<const uchar4*>(&idx_xy[1][nx + 8]);
-      uchar4 c1_3 = *reinterpret_cast<const uchar4*>(&idx_xy[1][nx + 12]);
-
-      uint16_t w0[13];
-      w0[0]  = c0_0.x + nz; w0[1]  = c0_0.y + nz; w0[2]  = c0_0.z + nz; w0[3]  = c0_0.w + nz;
-      w0[4]  = c0_1.x + nz; w0[5]  = c0_1.y + nz; w0[6]  = c0_1.z + nz; w0[7]  = c0_1.w + nz;
-      w0[8]  = c0_2.x + nz; w0[9]  = c0_2.y + nz; w0[10] = c0_2.z + nz; w0[11] = c0_2.w + nz;
-      w0[12] = c0_3.x + nz;
-
-      uint16_t w1[13];
-      w1[0]  = c1_0.x + nz; w1[1]  = c1_0.y + nz; w1[2]  = c1_0.z + nz; w1[3]  = c1_0.w + nz;
-      w1[4]  = c1_1.x + nz; w1[5]  = c1_1.y + nz; w1[6]  = c1_1.z + nz; w1[7]  = c1_1.w + nz;
-      w1[8]  = c1_2.x + nz; w1[9]  = c1_2.y + nz; w1[10] = c1_2.z + nz; w1[11] = c1_2.w + nz;
-      w1[12] = c1_3.x + nz;
-
+    // Word m of column col's copy r: the bytes for z = 4 * m + r .. 4 * m + r + 3 (wrapping at 256)
+    const uint32_t* gate_raw_words = reinterpret_cast<const uint32_t*>(gate_raw);
+    for (uint32_t i = nz; i < 4 * 4 * 128; i += block_dim_x) {
+      const uint32_t col = i >> 9;
+      const uint32_t r = (i >> 7) & 3;
+      const uint32_t m = i & 127;
+      (&gate_q[0][0][0])[i] = __funnelshift_r(gate_raw_words[col * 64 + (m & 63)],
+                                              gate_raw_words[col * 64 + ((m + 1) & 63)], 8 * r);
+    }
+    {
+      // column col's word for z = 4 * z4 .. at gate_q[col][at & 3][(at >> 2) + z4], packed as
+      // four 16-bit indices into gate_q
+      uint32_t offsets[4];
 #pragma unroll
-      for (int candidate = 0; candidate < 8; ++candidate) {
-        const uint16_t* cw0 = &w0[candidate];
-        const uint16_t* cw1 = &w1[candidate];
+      for (uint32_t col = 0; col < 4; ++col) {
+        const uint32_t at = idx_xy[col >> 1][nz + 2 + (col & 1)];
+        offsets[col] = col * 512 + (at & 3) * 128 + (at >> 2);
+      }
+      gate_offsets[nz] = make_uint2(offsets[0] | offsets[1] << 16, offsets[2] | offsets[3] << 16);
+    }
+
+    __syncthreads();
+
+    // Each thread takes z = 4 * z4 .. 4 * z4 + 3 at every 4th x, four windows a word, and
+    // flags the words with a window the gate may keep
+    const uint32_t* gate_words = &gate_q[0][0][0];
+    const uint32_t z4 = nz & 63;
+    const uint32_t x_first = nz >> 6;
+    uint64_t flagged = 0;
+#pragma unroll 4
+    for (uint32_t i = 0; i < 64; ++i) {
+      flagged |= (uint64_t)(gate_bytes(gate_words, gate_offsets[x_first + 4 * i], z4) != 0) << i;
+    }
+
+    while (flagged) {
+      const uint32_t i = __ffsll(flagged) - 1;
+      flagged &= flagged - 1;
+      const int32_t wx = x_first + 4 * i;
+      for (uint32_t keep = gate_bytes(gate_words, gate_offsets[wx], z4); keep; keep &= keep - 1) {
+        const int32_t wz = 4 * z4 + (__ffs(keep) >> 3) - 1;
+        uint16_t cw0[6], cw1[6];
+#pragma unroll
+        for (int32_t dnx = 0; dnx < 6; ++dnx) {
+          cw0[dnx] = (idx_xy[0][wx + dnx] + wz) & 0xFF;
+          cw1[dnx] = (idx_xy[1][wx + dnx] + wz) & 0xFF;
+        }
 
         const float gate = score_center_2x2(conv_z0, conv_z1, cw0, cw1);
         if (gate >= kGradVecs1PrefilterThreshold) {
@@ -847,18 +898,11 @@ __launch_bounds__(block_dim_x) void kernel(
           if (score > kGradVecs1FinalThreshold) {
             uint32_t res_idx = atomicAdd(outputs.len, 1);
             if (res_idx < outputs.max_len) {
-              outputs.data[res_idx] = {seed_index, x + candidate * cell_size, z};
+              outputs.data[res_idx] = {seed_index, x_center + wx * cell_size, z_center + wz * cell_size};
             }
           }
         }
       }
-
-      x += 8 * cell_size;
-
-      c0_0 = c0_2;
-      c0_1 = c0_3;
-      c1_0 = c1_2;
-      c1_1 = c1_3;
     }
   }
 }
